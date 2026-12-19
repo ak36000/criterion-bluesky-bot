@@ -310,24 +310,56 @@ const REVERSE_MAPS = ['macintosh', 'windows-1252'].map((enc) => {
   return map;
 });
 
-function fixMojibake(str) {
-  if (!str || !/[^\x00-\x7f]/.test(str)) return str; // pure ASCII: nothing to fix
+// Works run by run (each stretch of non-ASCII characters is repaired on its
+// own), so a string with one broken accent and one correct one, like
+// "C√©saire and Josué", is still fixed. A run is only replaced when it
+// reverses to valid UTF-8, so correctly-written accents are left alone.
+function fixMojibakeRun(run) {
   for (const map of REVERSE_MAPS) {
     const bytes = [];
     let ok = true;
-    for (const ch of str) {
-      const cp = ch.codePointAt(0);
-      if (cp < 0x80) bytes.push(cp);
-      else if (map.has(ch)) bytes.push(map.get(ch));
+    for (const ch of run) {
+      if (map.has(ch)) bytes.push(map.get(ch));
       else { ok = false; break; }
     }
     if (!ok) continue;
     try {
       const fixed = new TextDecoder('utf-8', { fatal: true }).decode(new Uint8Array(bytes));
-      if (fixed !== str) return fixed;
+      if (fixed !== run) return fixed;
     } catch { /* not valid UTF-8 after reversal, so not mojibake from this charset */ }
   }
-  return str;
+  return run;
+}
+
+function fixMojibake(str) {
+  if (!str || !/[^\x00-\x7f]/.test(str)) return str; // pure ASCII: nothing to fix
+  return str.replace(/[^\x00-\x7f]+/g, fixMojibakeRun).normalize('NFC');
+}
+
+// Clean up a title from any source: repair mojibake, use composed accents
+// (NFC), and tidy whitespace.
+function cleanTitle(str) {
+  return fixMojibake(String(str ?? '')).normalize('NFC').replace(/\s+/g, ' ').trim();
+}
+
+// Loose title comparison, used wherever the bot decides "is this the film we
+// already posted?". Titles come from different places (the schedule feed,
+// the now-playing page, saved state) that don't always agree on accents,
+// encoding, curly quotes or capitalization, and an exact === comparison
+// turned one such difference into a duplicate post (Dec 17 2026, "The Ballad
+// of Suzanne Césaire").
+function titleKey(str) {
+  return cleanTitle(str)
+    .normalize('NFKD')
+    .replace(/\p{M}/gu, '')          // drop accent marks
+    .toLowerCase()
+    .replace(/&/g, 'and')
+    .replace(/[^\p{L}\p{N}]+/gu, ''); // drop punctuation and spaces
+}
+
+function sameTitle(a, b) {
+  if (!a || !b) return false;
+  return titleKey(a) === titleKey(b);
 }
 
 // --- DynamoDB state (replaces the Worker's KV namespace) ---
@@ -417,7 +449,9 @@ function mergeSplitEntries(entries) {
     } else {
       out.push({
         mediaid: e.mediaid,
-        title: e.title ?? e.episodeTitle ?? '',
+        // Criterion's feed sometimes carries mojibake titles (e.g.
+        // "C√©saire" for "Césaire"), so clean them before use.
+        title: cleanTitle(e.title ?? e.episodeTitle ?? ''),
         startTime: e.startTime,
         endTime: e.endTime,
         programType: e.programType ?? null,
@@ -836,7 +870,7 @@ async function scrapeNowPlaying(console) {
     return { title: '', filmHref: null };
   }
   const $ = cheerio.load(await res.text());
-  const title = fixMojibake($('h1').first().text().trim());
+  const title = cleanTitle($('h1').first().text());
   const filmHrefRaw = $('a[href*="/films/"]').first().attr('href') || null;
   const filmHref = filmHrefRaw ? new URL(filmHrefRaw, 'https://www.criterionchannel.com').toString() : null;
   if (PLACEHOLDER_TITLES.has(title)) {
@@ -1245,7 +1279,7 @@ async function runScheduleMode({ entries, state, now, dryRun, console }) {
   if (due && dueKey !== state.lastPostedKey) {
     // Already posted under its title (by the fallback, or by the version of
     // the bot before this one): adopt it instead of posting it again.
-    action = dueStarted && due.title === state.lastTitle ? 'adopt' : 'post';
+    action = dueStarted && sameTitle(due.title, state.lastTitle) ? 'adopt' : 'post';
   }
 
   const updates = {
@@ -1380,11 +1414,11 @@ async function verifyNowPlaying({ entries, state, verifyKey, verifyAttempts, now
     console.warn(`VERIFY could not read the now-playing page (attempt ${verifyAttempts + 1}/${VERIFY_MAX_ATTEMPTS}).`);
     return { verify: 'unreadable', done: giveUp };
   }
-  if (title === state.lastTitle || (expected && title === expected.title)) {
+  if (sameTitle(title, state.lastTitle) || (expected && sameTitle(title, expected.title))) {
     console.log(`VERIFY ok: now playing "${title}" as scheduled.`);
     return { verify: 'ok', title, done: true };
   }
-  if (previous && title === previous.title) {
+  if (previous && sameTitle(title, previous.title)) {
     // The page hasn't caught up with the change yet.
     console.log(`VERIFY page still shows the previous film "${title}" (attempt ${verifyAttempts + 1}/${VERIFY_MAX_ATTEMPTS}).`);
     if (giveUp) console.warn('VERIFY giving up: page never showed the scheduled film.');
@@ -1414,7 +1448,7 @@ async function runFallbackMode({ state, now, dryRun, console }) {
   const fastPollCount = fastPollCountStr ? parseInt(fastPollCountStr, 10) : 0;
 
   const { title, filmHref } = await scrapeNowPlaying(console);
-  const titleChanged = Boolean(title) && title !== lastTitle;
+  const titleChanged = Boolean(title) && !sameTitle(title, lastTitle);
 
   let details = { imageUrl: null, filmInfo: '', runtimeMinutes: null, releaseYear: null, leavingText: null };
   if (titleChanged || dryRun) details = await getFilmDetails(filmHref, console);
